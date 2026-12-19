@@ -80,10 +80,15 @@ jobs:
         if: steps.read.outputs.commit != ''
         run: vimma/tools/package/install-nix.sh
 
+      # Resolving nixos-unstable calls GitHub's API, which refuses unauthenticated callers past a
+      # shared rate limit (HTTP 403 on hosted runners): Nix gets the job's read-only token for
+      # that, in this step only, which builds nothing.
       - name: Update flake.lock
         id: lock
         if: steps.read.outputs.commit != ''
         working-directory: nix
+        env:
+          NIX_CONFIG: access-tokens = github.com=${{ github.token }}
         run: |
           nix --extra-experimental-features 'nix-command flakes' flake update nixpkgs
           if git diff --quiet -- flake.lock; then
