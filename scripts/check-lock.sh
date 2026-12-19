@@ -29,7 +29,7 @@ input='.nodes.nixpkgs.original == {"owner": "NixOS", "repo": "nixpkgs", "ref": "
   and .nodes.nixpkgs.locked.repo == "nixpkgs"
   and (.nodes.nixpkgs.locked.rev | type == "string" and test("^[0-9a-f]{40}$"))
   and (.nodes.nixpkgs.locked.narHash | type == "string" and test("^sha256-[A-Za-z0-9+/]{43}=$"))
-  and (.nodes.nixpkgs.locked.lastModified | type == "number")'
+  and (.nodes.nixpkgs.locked.lastModified | type == "number" and . > 0 and . == floor)'
 for f in "$old" "$new"; do
   jq -e "$input" "$f" > /dev/null || fail "$f: nixpkgs is not NixOS/nixpkgs at nixos-unstable"
 done
@@ -37,4 +37,6 @@ done
 o=$(jq -r .nodes.nixpkgs.locked.rev "$old")
 n=$(jq -r .nodes.nixpkgs.locked.rev "$new")
 [ "$o" != "$n" ] || fail "the new lock has the old revision"
+jq -e --slurpfile old "$old" '.nodes.nixpkgs.locked.lastModified >= $old[0].nodes.nixpkgs.locked.lastModified' "$new" > /dev/null \
+  || fail "the new revision's lastModified is before the old one's"
 echo "$o $n"

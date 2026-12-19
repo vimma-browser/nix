@@ -23,7 +23,9 @@ permissions: {}
 
 concurrency:
   group: check-${{ github.ref }}
-  cancel-in-progress: true
+  # Only a pull request's newer push replaces its run: on main, a lock push right after a release
+  # push would otherwise cancel the check of the new package.nix.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # The lock refresh's scripts and the workflows' limits; no Nix.
@@ -40,6 +42,9 @@ jobs:
 
       - name: tests/lock-test.sh
         run: tests/lock-test.sh
+
+      - name: tests/gh-scripts-test.sh
+        run: tests/gh-scripts-test.sh
 
       - name: tests/workflows-test.sh
         run: tests/workflows-test.sh
@@ -58,27 +63,14 @@ jobs:
         with:
           persist-credentials: false
 
-      # The commit must be on vimma-browser/vimma's main: GitHub serves a fork's commits from the
-      # parent repository too, and only main's commits are ones the project tested or released.
+      # The commit must be on vimma-browser/vimma's main (scripts/release-commit.sh).
       - name: Read the release's commit
         id: read
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ ! -e package.nix ]; then
-            echo "::notice::no package.nix yet: the first release's push adds it; nothing to build"
-            exit 0
-          fi
-          commit=$(sed -nE 's/^  commit = "([0-9a-f]{40})";$/\1/p' package.nix)
-          [ -n "$commit" ] && [ "$(printf '%s\n' "$commit" | wc -l)" = 1 ] \
-            || { echo "::error::package.nix does not record one commit"; exit 1; }
-          # The compare API's status is the second commit's against the first: ahead when main has
-          # the commit and more, identical when main is the commit.
-          status=$(gh api "repos/vimma-browser/vimma/compare/$commit...main" --jq .status)
-          case "$status" in
-            ahead | identical) ;;
-            *) echo "::error::$commit is not on vimma-browser/vimma's main ($status)"; exit 1 ;;
-          esac
+          commit=$(scripts/release-commit.sh)
+          [ -n "$commit" ] || { echo "::notice::no package.nix yet: the first release's push adds it; nothing to build"; exit 0; }
           stable=$(gh api "repos/vimma-browser/vimma/contents/tools/package/nixpkgs.json?ref=$commit" \
             -H 'Accept: application/vnd.github.raw' | jq -r .branch)
           echo "$stable" | grep -Eqx 'nixos-[0-9]{2}\.[0-9]{2}' \

@@ -31,8 +31,14 @@ for wf in "$root"/.github/workflows/*.yml; do
   check "$w: no step has a cache input" \
     '[.jobs[].steps[]? | .with // {} | keys[] | select(test("cache"))] | length == 0' "$w"
   check "$w: the workflow's token has no permission by default" '.permissions == {}' "$w"
+  check "$w: no job calls a reusable workflow" '[.jobs[] | select(.uses != null)] | length == 0' "$w"
+  check "$w: no trigger that runs with a fork's input and this repository's secrets" \
+    '(.on // .[true]) | (if type == "object" then keys elif type == "array" then . else [.] end)
+       | map(select(. == "pull_request_target" or . == "workflow_run")) | length == 0' "$w"
 done
 
+check "check.yml: every job's token reads contents only" \
+  '[.jobs[] | .permissions] | all(. == {"contents": "read"})' check.yml
 check "check.yml: no job has an environment or reads a secret" \
   '[.jobs[] | select(.environment != null or (tostring | test("secrets\\.")))] | length == 0' check.yml
 
@@ -47,11 +53,18 @@ check "$u: the push job runs only on main" \
   '.jobs.push.if | test("github.ref == '"'"'refs/heads/main'"'"'")' $u
 check "$u: the push job runs no Nix and no smoke script" \
   '[.jobs.push.steps[] | .run // empty | select(test("\\bnix(-build|-store|-smoke|-instantiate)?\\b|install-nix"))] | length == 0' $u
-check "$u: the push job runs only main's check-lock.sh and push-lock.sh" \
-  '[.jobs.push.steps[] | .run // empty | scan("scripts/[a-z-]+\\.sh")] | unique == ["scripts/check-lock.sh", "scripts/push-lock.sh"]' $u
+check "$u: the push job runs only main's check-lock.sh, check-revs.sh and push-lock.sh" \
+  '[.jobs.push.steps[] | .run // empty | scan("scripts/[a-z-]+\\.sh")] | unique == ["scripts/check-lock.sh", "scripts/check-revs.sh", "scripts/push-lock.sh"]' $u
 check "$u: the push job's token reads contents only" '.jobs.push.permissions == {"contents": "read"}' $u
 check "$u: the update job, which runs Nix, holds a read-only token and no environment" \
   '.jobs.update.permissions == {"contents": "read"} and .jobs.update.environment == null' $u
+check "$u: the verify job holds a read-only token and no environment" \
+  '.jobs.verify.permissions == {"contents": "read"} and .jobs.verify.environment == null' $u
+check "$u: the verify job evaluates nothing: it only prefetches the revision" \
+  '[.jobs.verify.steps[] | .run // empty | select(test("nix(-build|-instantiate| build| eval|-smoke)"))] | length == 0' $u
+check "$u: the push job needs verify and writes the lock from its hash" \
+  '(.jobs.push.needs | index("verify")) and (.jobs.push.steps[1].env.NARHASH == "${{ needs.verify.outputs.narhash }}")
+     and (.jobs.push.steps[1].env.LASTMODIFIED == "${{ needs.verify.outputs.lastmodified }}")' $u
 check "$u: the push job takes the lock from the update job only once every step passed" \
   '(.jobs.update.steps | last | .id == "done") and .jobs.update.outputs.lock == "${{ steps.done.outputs.lock }}"' $u
 check "$u: the push step pins github.com's host key" \

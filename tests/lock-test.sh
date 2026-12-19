@@ -64,6 +64,10 @@ variant rev '.nodes.nixpkgs.locked.rev = "main"'
 expect_fail "check-lock: refuses a revision that is not a commit" "not NixOS/nixpkgs" check "$work/rev.lock"
 variant narhash '.nodes.nixpkgs.locked.narHash = "sha1-x"'
 expect_fail "check-lock: refuses a malformed narHash" "not NixOS/nixpkgs" check "$work/narhash.lock"
+variant float '.nodes.nixpkgs.locked.lastModified += 0.5'
+expect_fail "check-lock: refuses a lastModified that is not a whole number" "not NixOS/nixpkgs" check "$work/float.lock"
+variant earlier '.nodes.nixpkgs.locked.lastModified -= 1200'
+expect_fail "check-lock: refuses a lastModified before the old one" "before the old" check "$work/earlier.lock"
 echo '[]' > "$work/array.lock"
 expect_fail "check-lock: refuses a lock that is not an object" "not a JSON object" check "$work/array.lock"
 
