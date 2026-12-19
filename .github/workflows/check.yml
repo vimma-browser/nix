@@ -1,0 +1,168 @@
+# Builds Vimma's package through the flake and through default.nix, and runs Vimma's own smoke
+# script on it (vimma-browser/vimma, tools/package/nix-smoke.sh; docs/specs/nix-package.md,
+# decision 8), against three nixpkgs: the revision flake.lock pins, the current NixOS stable
+# branch, and nixos-unstable. Users who make the flake follow their own nixpkgs bring one of the
+# last two, and attribute names move between nixpkgs releases.
+#
+# The script, vimma-open.sh, the nixpkgs pin and the Nix installer come from a sparse checkout of
+# vimma-browser/vimma at the commit package.nix records, the commit the release was built from,
+# not from a tag, which could be moved. The stable branch is the one that commit's
+# tools/package/nixpkgs.json names, so a new NixOS release needs no edit here.
+#
+# Until the first release's push, the repository has no package.nix: the check says so and passes.
+# Nothing here restores or saves an Actions cache: this runs a nixpkgs closure on main, in the
+# cache scope of every other run here, update-lock.yml's push job among them.
+name: check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: check-${{ github.ref }}
+  # Only a pull request's newer push replaces its run: on main, a lock push right after a release
+  # push would otherwise cancel the check of the new package.nix.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # The lock refresh's scripts and the workflows' limits; no Nix.
+  test:
+    name: Scripts and workflows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: tests/lock-test.sh
+        run: tests/lock-test.sh
+
+      - name: tests/gh-scripts-test.sh
+        run: tests/gh-scripts-test.sh
+
+      - name: tests/workflows-test.sh
+        run: tests/workflows-test.sh
+
+  package:
+    name: Read package.nix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.read.outputs.commit }}
+      matrix: ${{ steps.read.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The commit must be on vimma-browser/vimma's main (scripts/release-commit.sh).
+      - name: Read the release's commit
+        id: read
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit=$(scripts/release-commit.sh)
+          [ -n "$commit" ] || { echo "::notice::no package.nix yet: the first release's push adds it; nothing to build"; exit 0; }
+          stable=$(gh api "repos/vimma-browser/vimma/contents/tools/package/nixpkgs.json?ref=$commit" \
+            -H 'Accept: application/vnd.github.raw' | jq -r .branch)
+          [[ $stable =~ ^nixos-[0-9]{2}\.[0-9]{2}$ ]] \
+            || { echo "::error::nixpkgs.json at $commit names no NixOS stable branch: '$stable'"; exit 1; }
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          jq -cn --arg stable "$stable" '{nixpkgs: ["lock", $stable, "nixos-unstable"]}' \
+            | sed 's/^/matrix=/' >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build and smoke-test (${{ matrix.nixpkgs }})
+    needs: package
+    if: needs.package.outputs.commit != ''
+    runs-on: ubuntu-24.04
+    # Three builds and Vimma under Xvfb, with the release tarball and the closure fetched first.
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.package.outputs.matrix) }}
+    env:
+      NIXPKGS: ${{ matrix.nixpkgs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: nix
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: vimma-browser/vimma
+          ref: ${{ needs.package.outputs.commit }}
+          path: vimma
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tools/package/install-nix.sh
+            /tools/package/nix-smoke.sh
+            /tools/package/nixpkgs.json
+            /tools/package/vimma-open.sh
+
+      - name: Nix (pinned by version and SHA-256)
+        run: vimma/tools/package/install-nix.sh
+
+      # The nixpkgs this entry builds against, as a store path and, for a branch, a flake ref
+      # locked to the same revision.
+      # Resolving a branch calls GitHub's API, which refuses unauthenticated callers past a shared
+      # rate limit (HTTP 403 on hosted runners): Nix gets the job's read-only token for that, in
+      # this step only, which evaluates and builds nothing.
+      - name: Fetch nixpkgs
+        id: nixpkgs
+        working-directory: nix
+        env:
+          NIX_CONFIG: access-tokens = github.com=${{ github.token }}
+        run: |
+          nix() { command nix --extra-experimental-features 'nix-command flakes' "$@"; }
+          ref=
+          case "$NIXPKGS" in
+            lock)
+              path=$(nix flake archive --json | jq -r .inputs.nixpkgs.path)
+              ;;
+            nixos-unstable | nixos-[0-9][0-9].[0-9][0-9])
+              json=$(nix flake prefetch --json "github:NixOS/nixpkgs/$NIXPKGS")
+              path=$(jq -r .storePath <<< "$json")
+              rev=$(jq -r .locked.rev <<< "$json")
+              [[ $rev =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no revision for $NIXPKGS"; exit 1; }
+              ref="github:NixOS/nixpkgs/$rev"
+              ;;
+            *) echo "::error::unknown nixpkgs '$NIXPKGS'"; exit 1 ;;
+          esac
+          case "$path" in /nix/store/*) ;; *) echo "::error::no store path for $NIXPKGS"; exit 1 ;; esac
+          echo "nixpkgs $NIXPKGS: $path ${ref:-(flake.lock)}"
+          echo "path=$path" >> "$GITHUB_OUTPUT"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Build through the flake
+        working-directory: nix
+        env:
+          REF: ${{ steps.nixpkgs.outputs.ref }}
+        run: |
+          args=()
+          [ -z "$REF" ] || args=(--override-input nixpkgs "$REF")
+          nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths \
+            "${args[@]}" .#vimma .#default
+
+      - name: Build through default.nix
+        working-directory: nix
+        env:
+          NIXPKGS_PATH: ${{ steps.nixpkgs.outputs.path }}
+        run: nix-build --no-out-link -I "nixpkgs=$NIXPKGS_PATH" default.nix
+
+      - name: Smoke test
+        env:
+          NIXPKGS_PATH: ${{ steps.nixpkgs.outputs.path }}
+        run: vimma/tools/package/nix-smoke.sh --nixpkgs "$NIXPKGS_PATH" nix/package.nix
