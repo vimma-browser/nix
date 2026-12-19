@@ -71,6 +71,34 @@ expect_fail "check-lock: refuses a lastModified before the old one" "before the 
 echo '[]' > "$work/array.lock"
 expect_fail "check-lock: refuses a lock that is not an object" "not a JSON object" check "$work/array.lock"
 
+# write-lock.sh: main's lock at the verified values, only when the tested lock is that lock.
+lm=$(jq .nodes.nixpkgs.locked.lastModified "$work/new.lock")
+write() { "$root/scripts/write-lock.sh" "$work/old.lock" "$1" "${2:-$new_rev}" "${3:-$hash}" "${4:-$lm}"; }
+b64() { base64 -w0 "$1"; }
+expect_ok "write-lock: writes the tested lock" write "$(b64 "$work/new.lock")"
+cmp -s <(write "$(b64 "$work/new.lock")") <(jq . "$work/new.lock") \
+  && pass "write-lock: writes main's lock with the three values" || bad "write-lock: writes main's lock with the three values"
+l() { jq -r ".nodes.nixpkgs.locked.$1" "$root/flake.lock"; }
+cmp -s "$root/flake.lock" <("$root/scripts/write-lock.sh" "$root/flake.lock" "$(b64 "$root/flake.lock")" \
+  "$(l rev)" "$(l narHash)" "$(l lastModified)") \
+  && pass "write-lock: keeps the lock's bytes as Nix writes them" || bad "write-lock: keeps the lock's bytes as Nix writes them"
+other=3333333333333333333333333333333333333333
+expect_fail "write-lock: refuses a tested lock at another revision" "not main's lock" write "$(b64 "$work/new.lock")" "$other"
+expect_fail "write-lock: refuses a tested lock with another narHash" "not main's lock" \
+  write "$(b64 "$work/new.lock")" "$new_rev" "sha256-L+QR2/Mrnz3s/osFfYnHwhWvRuLm4gRwi0CdcWtnN8Y="
+expect_fail "write-lock: refuses a tested lock with another lastModified" "not main's lock" \
+  write "$(b64 "$work/new.lock")" "$new_rev" "$hash" $((lm + 1))
+variant extra '.nodes.nixpkgs.locked.url = "https://example.com/x.tar.gz"'
+expect_fail "write-lock: refuses a tested lock with anything else changed" "not main's lock" write "$(b64 "$work/extra.lock")"
+cat "$work/new.lock" "$work/new.lock" > "$work/two.lock"
+expect_fail "write-lock: refuses two JSON documents" "not one JSON object" write "$(b64 "$work/two.lock")"
+expect_fail "write-lock: refuses a lock that is not base64" "not base64" write 'not base64!'
+expect_fail "write-lock: refuses a revision that is not a commit" "not a commit" write "$(b64 "$work/new.lock")" "$new_rev
+main"
+expect_fail "write-lock: refuses a malformed narHash" "not a narHash" write "$(b64 "$work/new.lock")" "$new_rev" "sha256-x"
+expect_fail "write-lock: refuses a lastModified that is not a number" "not a lastModified" \
+  write "$(b64 "$work/new.lock")" "$new_rev" "$hash" "1e3"
+
 # push-lock.sh, against a bare repository standing for this one.
 git init --quiet --bare --initial-branch=main "$work/remote.git"
 git clone --quiet "$work/remote.git" "$work/seed" 2> /dev/null

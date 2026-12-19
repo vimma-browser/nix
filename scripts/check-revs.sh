@@ -14,7 +14,7 @@ fail() {
 }
 
 for rev in "$old" "$new"; do
-  echo "$rev" | grep -Eqx '[0-9a-f]{40}' || fail "'$rev' is not a commit"
+  [[ $rev =~ ^[0-9a-f]{40}$ ]] || fail "'$rev' is not a commit"
 done
 # The compare API's status is the second commit's against the first. per_page=1 keeps a week of
 # nixpkgs commits out of the answer; the status covers the whole range.
