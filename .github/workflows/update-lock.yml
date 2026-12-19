@@ -1,0 +1,208 @@
+# Moves flake.lock's nixpkgs to the newest nixos-unstable each week, so that flake users who do
+# not bring their own nixpkgs get the run-time libraries' fixes (FFmpeg, GTK, curl and the rest)
+# whatever Vimma's release cadence (vimma-browser/vimma, docs/specs/nix-package.md, decision 12).
+#
+# Two jobs, so that the key never meets Nix:
+# - update runs Nix: it updates the lock, builds the package through the flake and through
+#   default.nix, and runs Vimma's smoke script, as check.yml does. It holds a read-only token, no
+#   environment and no secret, and gives the new lock as an output only once all of them pass.
+# - push holds LOCK_SSH_KEY, a write deploy key of this repository, in the lock-refresh
+#   environment, whose only deployment ref is main. It runs neither Nix nor the smoke script,
+#   only main's scripts/check-lock.sh and scripts/push-lock.sh (tests/lock-test.sh). It pushes
+#   only a commit that changes flake.lock alone, with the nixpkgs input's owner, repository and
+#   ref unchanged, and a new revision that is on nixos-unstable and newer than the old one. When
+#   main has moved since its clone (the release push changes package.nix), it fetches and pushes
+#   again on main's new tip, once; otherwise it fails to an issue here.
+# Nothing here restores or saves an Actions cache: update runs a nixpkgs closure on main, in the
+# cache scope that push shares.
+name: update-lock
+
+on:
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: update-lock
+  cancel-in-progress: false
+
+jobs:
+  update:
+    name: Update flake.lock, build and smoke-test
+    if: github.repository == 'vimma-browser/nix' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      lock: ${{ steps.done.outputs.lock }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: nix
+
+      # As check.yml: the commit the release was built from, on vimma-browser/vimma's main.
+      - name: Read the release's commit
+        id: read
+        working-directory: nix
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -e package.nix ]; then
+            echo "::notice::no package.nix yet, so nothing to test a new lock with; flake.lock unchanged"
+            exit 0
+          fi
+          commit=$(sed -nE 's/^  commit = "([0-9a-f]{40})";$/\1/p' package.nix)
+          [ -n "$commit" ] && [ "$(printf '%s\n' "$commit" | wc -l)" = 1 ] \
+            || { echo "::error::package.nix does not record one commit"; exit 1; }
+          status=$(gh api "repos/vimma-browser/vimma/compare/$commit...main" --jq .status)
+          case "$status" in
+            behind | identical) ;;
+            *) echo "::error::$commit is not on vimma-browser/vimma's main ($status)"; exit 1 ;;
+          esac
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.read.outputs.commit != ''
+        with:
+          repository: vimma-browser/vimma
+          ref: ${{ steps.read.outputs.commit }}
+          path: vimma
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tools/package/install-nix.sh
+            /tools/package/nix-smoke.sh
+            /tools/package/nixpkgs.json
+            /tools/package/vimma-open.sh
+
+      - name: Nix (pinned by version and SHA-256)
+        if: steps.read.outputs.commit != ''
+        run: vimma/tools/package/install-nix.sh
+
+      - name: Update flake.lock
+        id: lock
+        if: steps.read.outputs.commit != ''
+        working-directory: nix
+        run: |
+          nix --extra-experimental-features 'nix-command flakes' flake update nixpkgs
+          if git diff --quiet -- flake.lock; then
+            echo "::notice::nixos-unstable has not moved; flake.lock unchanged"
+            exit 0
+          fi
+          git diff -- flake.lock
+          path=$(nix --extra-experimental-features 'nix-command flakes' flake archive --json | jq -r .inputs.nixpkgs.path)
+          case "$path" in /nix/store/*) ;; *) echo "::error::no store path for the new nixpkgs"; exit 1 ;; esac
+          echo "path=$path" >> "$GITHUB_OUTPUT"
+
+      - name: Build through the flake
+        if: steps.lock.outputs.path != ''
+        working-directory: nix
+        run: |
+          nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths \
+            .#vimma .#default
+
+      - name: Build through default.nix
+        if: steps.lock.outputs.path != ''
+        working-directory: nix
+        env:
+          NIXPKGS_PATH: ${{ steps.lock.outputs.path }}
+        run: nix-build --no-out-link -I "nixpkgs=$NIXPKGS_PATH" default.nix
+
+      - name: Smoke test
+        if: steps.lock.outputs.path != ''
+        env:
+          NIXPKGS_PATH: ${{ steps.lock.outputs.path }}
+        run: vimma/tools/package/nix-smoke.sh --nixpkgs "$NIXPKGS_PATH" nix/package.nix
+
+      # Last, so that the push job gets a lock only once every step above has passed.
+      - name: Hand the new flake.lock to the push job
+        id: done
+        if: steps.lock.outputs.path != ''
+        run: echo "lock=$(base64 -w0 nix/flake.lock)" >> "$GITHUB_OUTPUT"
+
+  push:
+    name: Push flake.lock
+    needs: update
+    if: >-
+      needs.update.outputs.lock != '' && github.repository == 'vimma-browser/nix' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read # the compare API, in the check step only
+    # Holds LOCK_SSH_KEY; its only deployment ref is main, so no other branch can read the key,
+    # whatever its copy of this file says.
+    environment: lock-refresh
+    steps:
+      # main's copy, which the job's ref is: the scripts below, and the lock it replaces.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The update job ran a nixpkgs closure, so its output is untrusted: only the nixpkgs node's
+      # locked revision, narHash and lastModified may differ from main's lock, and the new
+      # revision must be on nixos-unstable and newer than the old one.
+      - name: Check the new flake.lock
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LOCK: ${{ needs.update.outputs.lock }}
+        run: |
+          printf '%s' "$LOCK" | grep -Eqx '[A-Za-z0-9+/]+={0,2}' || { echo "::error::the lock is not base64"; exit 1; }
+          printf '%s' "$LOCK" | base64 -d > "$RUNNER_TEMP/new.lock"
+          cp flake.lock "$RUNNER_TEMP/old.lock"
+          revs=$(scripts/check-lock.sh "$RUNNER_TEMP/old.lock" "$RUNNER_TEMP/new.lock")
+          read -r old new <<< "$revs"
+          [ "$(gh api "repos/NixOS/nixpkgs/compare/$old...$new" --jq .status)" = ahead ] \
+            || { echo "::error::$new is not newer than $old"; exit 1; }
+          case "$(gh api "repos/NixOS/nixpkgs/compare/$new...nixos-unstable" --jq .status)" in
+            behind | identical) ;;
+            *) echo "::error::$new is not on nixos-unstable"; exit 1 ;;
+          esac
+          echo "nixpkgs: $old -> $new"
+
+      # This repository's ruleset lets deploy keys push to main without a pull request.
+      - name: Push flake.lock
+        env:
+          LOCK_SSH_KEY: ${{ secrets.LOCK_SSH_KEY }}
+          # github.com's Ed25519 host key; fingerprint
+          # SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU as GitHub publishes it
+          # (https://api.github.com/meta, ssh_keys)
+          GITHUB_HOST_KEY: github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+        run: |
+          [ -n "$LOCK_SSH_KEY" ] || { echo "::error::LOCK_SSH_KEY is not set in the lock-refresh environment"; exit 1; }
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$LOCK_SSH_KEY" > ~/.ssh/lock-refresh
+          chmod 600 ~/.ssh/lock-refresh
+          printf '%s\n' "$GITHUB_HOST_KEY" > ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/lock-refresh -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          scripts/push-lock.sh "git@github.com:$GITHUB_REPOSITORY.git" "$RUNNER_TEMP/old.lock" "$RUNNER_TEMP/new.lock"
+
+  # Reports a failed update or push, which would otherwise leave flake users on old libraries
+  # unnoticed.
+  failure:
+    needs: [update, push]
+    if: >-
+      failure() && github.repository == 'vimma-browser/nix' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write # open or comment on the lock-refresh issue
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Open or update the failure issue
+        run: |
+          title="flake.lock refresh failed"
+          body="The weekly flake.lock refresh failed: $RUN_URL. Fix, then re-run: \`gh workflow run update-lock.yml -R $GITHUB_REPOSITORY\`."
+          open=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" \
+            --json number,title --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi
