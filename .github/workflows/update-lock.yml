@@ -58,9 +58,11 @@ jobs:
           commit=$(sed -nE 's/^  commit = "([0-9a-f]{40})";$/\1/p' package.nix)
           [ -n "$commit" ] && [ "$(printf '%s\n' "$commit" | wc -l)" = 1 ] \
             || { echo "::error::package.nix does not record one commit"; exit 1; }
+          # The compare API's status is the second commit's against the first: ahead when main has
+          # the commit and more, identical when main is the commit.
           status=$(gh api "repos/vimma-browser/vimma/compare/$commit...main" --jq .status)
           case "$status" in
-            behind | identical) ;;
+            ahead | identical) ;;
             *) echo "::error::$commit is not on vimma-browser/vimma's main ($status)"; exit 1 ;;
           esac
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
@@ -159,7 +161,7 @@ jobs:
           [ "$(gh api "repos/NixOS/nixpkgs/compare/$old...$new" --jq .status)" = ahead ] \
             || { echo "::error::$new is not newer than $old"; exit 1; }
           case "$(gh api "repos/NixOS/nixpkgs/compare/$new...nixos-unstable" --jq .status)" in
-            behind | identical) ;;
+            ahead | identical) ;;
             *) echo "::error::$new is not on nixos-unstable"; exit 1 ;;
           esac
           echo "nixpkgs: $old -> $new"
