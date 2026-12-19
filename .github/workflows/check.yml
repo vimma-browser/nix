@@ -73,7 +73,7 @@ jobs:
           [ -n "$commit" ] || { echo "::notice::no package.nix yet: the first release's push adds it; nothing to build"; exit 0; }
           stable=$(gh api "repos/vimma-browser/vimma/contents/tools/package/nixpkgs.json?ref=$commit" \
             -H 'Accept: application/vnd.github.raw' | jq -r .branch)
-          echo "$stable" | grep -Eqx 'nixos-[0-9]{2}\.[0-9]{2}' \
+          [[ $stable =~ ^nixos-[0-9]{2}\.[0-9]{2}$ ]] \
             || { echo "::error::nixpkgs.json at $commit names no NixOS stable branch: '$stable'"; exit 1; }
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
           jq -cn --arg stable "$stable" '{nixpkgs: ["lock", $stable, "nixos-unstable"]}' \
@@ -117,9 +117,14 @@ jobs:
 
       # The nixpkgs this entry builds against, as a store path and, for a branch, a flake ref
       # locked to the same revision.
+      # Resolving a branch calls GitHub's API, which refuses unauthenticated callers past a shared
+      # rate limit (HTTP 403 on hosted runners): Nix gets the job's read-only token for that, in
+      # this step only, which evaluates and builds nothing.
       - name: Fetch nixpkgs
         id: nixpkgs
         working-directory: nix
+        env:
+          NIX_CONFIG: access-tokens = github.com=${{ github.token }}
         run: |
           nix() { command nix --extra-experimental-features 'nix-command flakes' "$@"; }
           ref=
@@ -131,7 +136,7 @@ jobs:
               json=$(nix flake prefetch --json "github:NixOS/nixpkgs/$NIXPKGS")
               path=$(jq -r .storePath <<< "$json")
               rev=$(jq -r .locked.rev <<< "$json")
-              echo "$rev" | grep -Eqx '[0-9a-f]{40}' || { echo "::error::no revision for $NIXPKGS"; exit 1; }
+              [[ $rev =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no revision for $NIXPKGS"; exit 1; }
               ref="github:NixOS/nixpkgs/$rev"
               ;;
             *) echo "::error::unknown nixpkgs '$NIXPKGS'"; exit 1 ;;

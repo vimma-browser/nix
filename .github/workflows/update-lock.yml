@@ -6,15 +6,16 @@
 # - update runs Nix: it updates the lock, builds the package through the flake and through
 #   default.nix, and runs Vimma's smoke script, as check.yml does. It holds a read-only token, no
 #   environment and no secret, and gives the new lock as an output only once all of them pass.
-# - verify fetches the new revision's source by itself, with Nix but without evaluating any of
-#   it, and gives its narHash and lastModified, so that the lock's hash is not the update job's
-#   word. Read-only token, no environment, no secret.
+# - verify derives the release commit and the nixos-unstable revision itself, takes no value from
+#   update, and hashes the revision's source with Nix without evaluating any of it,
+#   so that neither the revision nor the lock's hash is the update job's word. Read-only token,
+#   no environment, no secret.
 # - push holds LOCK_SSH_KEY, a write deploy key of this repository, in the lock-refresh
 #   environment, whose only deployment ref is main. It runs neither Nix nor the smoke script,
-#   only main's scripts: check-lock.sh (only nixpkgs' revision may change, NixOS/nixpkgs at
-#   nixos-unstable kept), check-revs.sh (the revision is newer and on nixos-unstable), and
-#   push-lock.sh. It pushes a lock it writes itself from main's lock and verify's values, and only
-#   when that equals the lock the update job tested. The commit changes flake.lock alone. When
+#   only main's scripts: write-lock.sh (the lock pushed is main's lock at verify's values, and
+#   must equal the lock the update job tested), check-lock.sh (only nixpkgs' revision may change,
+#   NixOS/nixpkgs at nixos-unstable kept), check-revs.sh (the revision is newer and on
+#   nixos-unstable) and push-lock.sh. The commit changes flake.lock alone. When
 #   main has moved since its clone (the release push changes package.nix), it pushes again on
 #   main's new tip, once; otherwise it fails to an issue here.
 # Nothing here restores or saves an Actions cache: update runs a nixpkgs closure on main, in the
@@ -42,7 +43,6 @@ jobs:
       contents: read
     outputs:
       lock: ${{ steps.done.outputs.lock }}
-      commit: ${{ steps.read.outputs.commit }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -80,10 +80,15 @@ jobs:
         if: steps.read.outputs.commit != ''
         run: vimma/tools/package/install-nix.sh
 
+      # Resolving nixos-unstable calls GitHub's API, which refuses unauthenticated callers past a
+      # shared rate limit (HTTP 403 on hosted runners): Nix gets the job's read-only token for
+      # that, in this step only, which builds nothing.
       - name: Update flake.lock
         id: lock
         if: steps.read.outputs.commit != ''
         working-directory: nix
+        env:
+          NIX_CONFIG: access-tokens = github.com=${{ github.token }}
         run: |
           nix --extra-experimental-features 'nix-command flakes' flake update nixpkgs
           if git diff --quiet -- flake.lock; then
@@ -122,7 +127,7 @@ jobs:
         run: echo "lock=$(base64 -w0 nix/flake.lock)" >> "$GITHUB_OUTPUT"
 
   verify:
-    name: Hash the new revision's source
+    name: Resolve and hash the new revision
     needs: update
     if: >-
       needs.update.outputs.lock != '' && github.repository == 'vimma-browser/nix' &&
@@ -135,25 +140,28 @@ jobs:
       rev: ${{ steps.hash.outputs.rev }}
       narhash: ${{ steps.hash.outputs.narhash }}
       lastmodified: ${{ steps.hash.outputs.lastmodified }}
-    env:
-      COMMIT: ${{ needs.update.outputs.commit }}
-      LOCK: ${{ needs.update.outputs.lock }}
     steps:
-      # Only the revision is taken from the update job, and its form checked; the installer comes
-      # from vimma's main at the commit package.nix records, as in the update job.
-      - name: Take the revision
-        id: rev
+      # main's copy, which the job's ref is. No value comes from the update job: the release commit
+      # and the revision are derived again, and the push job compares the update job's lock.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: nix
+
+      - name: Read the release's commit
+        id: read
+        working-directory: nix
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          echo "$COMMIT" | grep -Eqx '[0-9a-f]{40}' || { echo "::error::no release commit"; exit 1; }
-          printf '%s' "$LOCK" | grep -Eqx '[A-Za-z0-9+/]+={0,2}' || { echo "::error::the lock is not base64"; exit 1; }
-          rev=$(printf '%s' "$LOCK" | base64 -d | jq -r .nodes.nixpkgs.locked.rev)
-          echo "$rev" | grep -Eqx '[0-9a-f]{40}' || { echo "::error::the lock names no nixpkgs revision"; exit 1; }
-          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+          commit=$(scripts/release-commit.sh)
+          [[ $commit =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no release commit on vimma's main"; exit 1; }
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: vimma-browser/vimma
-          ref: ${{ needs.update.outputs.commit }}
+          ref: ${{ steps.read.outputs.commit }}
           path: vimma
           persist-credentials: false
           sparse-checkout-cone-mode: false
@@ -162,20 +170,23 @@ jobs:
       - name: Nix (pinned by version and SHA-256)
         run: vimma/tools/package/install-nix.sh
 
-      # Fetches github:NixOS/nixpkgs/<rev> and hashes it; nothing in it is evaluated.
-      - name: Hash the source
+      # Resolves nixos-unstable itself and hashes that revision's source, evaluating nothing in it;
+      # write-lock.sh in the push job then wants the update job's lock to name the same. GitHub's
+      # API, which resolves the branch, gets the job's read-only token past the shared rate limit.
+      - name: Resolve nixos-unstable and hash its source
         id: hash
         env:
-          REV: ${{ steps.rev.outputs.rev }}
+          NIX_CONFIG: access-tokens = github.com=${{ github.token }}
         run: |
-          json=$(nix --extra-experimental-features 'nix-command flakes' flake prefetch --json "github:NixOS/nixpkgs/$REV")
-          [ "$(jq -r .locked.rev <<< "$json")" = "$REV" ] || { echo "::error::prefetch locked another revision"; exit 1; }
+          json=$(nix --extra-experimental-features 'nix-command flakes' flake prefetch --json github:NixOS/nixpkgs/nixos-unstable)
+          rev=$(jq -r .locked.rev <<< "$json")
           narhash=$(jq -r .hash <<< "$json")
           lastmodified=$(jq -r .locked.lastModified <<< "$json")
-          echo "$narhash" | grep -Eqx 'sha256-[A-Za-z0-9+/]{43}=' || { echo "::error::no narHash"; exit 1; }
-          echo "$lastmodified" | grep -Eqx '[1-9][0-9]*' || { echo "::error::no lastModified"; exit 1; }
-          echo "nixpkgs $REV: $narhash, lastModified $lastmodified"
-          { echo "rev=$REV"; echo "narhash=$narhash"; echo "lastmodified=$lastmodified"; } >> "$GITHUB_OUTPUT"
+          [[ $rev =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no revision"; exit 1; }
+          [[ $narhash =~ ^sha256-[A-Za-z0-9+/]{43}=$ ]] || { echo "::error::no narHash"; exit 1; }
+          [[ $lastmodified =~ ^[1-9][0-9]*$ ]] || { echo "::error::no lastModified"; exit 1; }
+          echo "nixos-unstable: $rev, $narhash, lastModified $lastmodified"
+          { echo "rev=$rev"; echo "narhash=$narhash"; echo "lastmodified=$lastmodified"; } >> "$GITHUB_OUTPUT"
 
   push:
     name: Push flake.lock
@@ -196,8 +207,9 @@ jobs:
         with:
           persist-credentials: false
 
-      # The update job ran a nixpkgs closure, so its lock is untrusted. The lock pushed is written
-      # here, from main's lock and verify's values, and must equal the one the update job tested.
+      # The update job ran a nixpkgs closure, so its lock is untrusted: the lock pushed is written
+      # here from main's lock and verify's values (write-lock.sh), and the update job's lock only
+      # has to equal it.
       - name: Check the new flake.lock
         env:
           GH_TOKEN: ${{ github.token }}
@@ -206,15 +218,8 @@ jobs:
           NARHASH: ${{ needs.verify.outputs.narhash }}
           LASTMODIFIED: ${{ needs.verify.outputs.lastmodified }}
         run: |
-          printf '%s' "$LOCK" | grep -Eqx '[A-Za-z0-9+/]+={0,2}' || { echo "::error::the lock is not base64"; exit 1; }
-          printf '%s' "$LOCK" | base64 -d > "$RUNNER_TEMP/tested.lock"
           cp flake.lock "$RUNNER_TEMP/old.lock"
-          echo "$LASTMODIFIED" | grep -Eqx '[1-9][0-9]*' || { echo "::error::verify gave no lastModified"; exit 1; }
-          jq --arg rev "$REV" --arg narHash "$NARHASH" --argjson lastModified "$LASTMODIFIED" \
-            '.nodes.nixpkgs.locked |= (.rev = $rev | .narHash = $narHash | .lastModified = $lastModified)' \
-            "$RUNNER_TEMP/old.lock" > "$RUNNER_TEMP/new.lock"
-          [ "$(jq -S . "$RUNNER_TEMP/new.lock")" = "$(jq -S . "$RUNNER_TEMP/tested.lock")" ] \
-            || { echo "::error::the update job's lock is not the one verify hashed"; exit 1; }
+          scripts/write-lock.sh "$RUNNER_TEMP/old.lock" "$LOCK" "$REV" "$NARHASH" "$LASTMODIFIED" > "$RUNNER_TEMP/new.lock"
           revs=$(scripts/check-lock.sh "$RUNNER_TEMP/old.lock" "$RUNNER_TEMP/new.lock")
           read -r old new <<< "$revs"
           scripts/check-revs.sh "$old" "$new"

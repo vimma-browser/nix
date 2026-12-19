@@ -40,21 +40,21 @@ done
 check "check.yml: every job's token reads contents only" \
   '[.jobs[] | .permissions] | all(. == {"contents": "read"})' check.yml
 check "check.yml: no job has an environment or reads a secret" \
-  '[.jobs[] | select(.environment != null or (tostring | test("secrets\\.")))] | length == 0' check.yml
+  '[.jobs[] | select(.environment != null or (tostring | test("\\bsecrets\\b")))] | length == 0' check.yml
 
 u=update-lock.yml
 check "$u: only the push job names an environment, lock-refresh" \
   '[.jobs | to_entries[] | select(.value.environment != null) | [.key, .value.environment]] == [["push", "lock-refresh"]]' $u
 check "$u: only the push job's push step reads a secret, LOCK_SSH_KEY" \
-  '[paths(type == "string" and test("secrets\\.")) as $p | getpath($p) as $v | [$p[1], $p[3], $v]]
+  '[paths(type == "string" and test("\\bsecrets\\b")) as $p | getpath($p) as $v | [$p[1], $p[3], $v]]
      == [["push", 2, "${{ secrets.LOCK_SSH_KEY }}"]]' $u
 check "$u: the push step is the one that pushes" '.jobs.push.steps[2].name == "Push flake.lock"' $u
 check "$u: the push job runs only on main" \
   '.jobs.push.if | test("github.ref == '"'"'refs/heads/main'"'"'")' $u
 check "$u: the push job runs no Nix and no smoke script" \
   '[.jobs.push.steps[] | .run // empty | select(test("\\bnix(-build|-store|-smoke|-instantiate)?\\b|install-nix"))] | length == 0' $u
-check "$u: the push job runs only main's check-lock.sh, check-revs.sh and push-lock.sh" \
-  '[.jobs.push.steps[] | .run // empty | scan("scripts/[a-z-]+\\.sh")] | unique == ["scripts/check-lock.sh", "scripts/check-revs.sh", "scripts/push-lock.sh"]' $u
+check "$u: the push job runs only main's write-lock.sh, check-lock.sh, check-revs.sh and push-lock.sh" \
+  '[.jobs.push.steps[] | .run // empty | scan("scripts/[a-z-]+\\.sh")] | unique == ["scripts/check-lock.sh", "scripts/check-revs.sh", "scripts/push-lock.sh", "scripts/write-lock.sh"]' $u
 check "$u: the push job's token reads contents only" '.jobs.push.permissions == {"contents": "read"}' $u
 check "$u: the update job, which runs Nix, holds a read-only token and no environment" \
   '.jobs.update.permissions == {"contents": "read"} and .jobs.update.environment == null' $u
@@ -62,6 +62,11 @@ check "$u: the verify job holds a read-only token and no environment" \
   '.jobs.verify.permissions == {"contents": "read"} and .jobs.verify.environment == null' $u
 check "$u: the verify job evaluates nothing: it only prefetches the revision" \
   '[.jobs.verify.steps[] | .run // empty | select(test("nix(-build|-instantiate| build| eval|-smoke)"))] | length == 0' $u
+check "$u: the verify job takes no value from the update job" \
+  '[.jobs.verify | del(.if) | .. | strings | select(test("needs\\."))] | length == 0' $u
+check "$u: the update job hands on its lock and nothing else" '.jobs.update.outputs | keys == ["lock"]' $u
+check "$u: the push job takes only the lock from the update job" \
+  '[.jobs.push | del(.if) | .. | strings | select(test("needs\\.update\\."))] == ["${{ needs.update.outputs.lock }}"]' $u
 check "$u: the push job needs verify and writes the lock from its hash" \
   '(.jobs.push.needs | index("verify")) and (.jobs.push.steps[1].env.NARHASH == "${{ needs.verify.outputs.narhash }}")
      and (.jobs.push.steps[1].env.LASTMODIFIED == "${{ needs.verify.outputs.lastmodified }}")' $u
